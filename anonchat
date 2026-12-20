@@ -1,0 +1,402 @@
+import asyncio
+import logging
+import os
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+
+import aiosqlite
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+)
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+DB_PATH = os.getenv("DB_PATH", "anonchat.sqlite3")
+MAX_MESSAGE_LENGTH = 2000
+AI_MAX_HISTORY = 12
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is missing. Add it to your .env file.")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("anonchat")
+
+router = Router()
+dp = Dispatcher()
+dp.include_router(router)
+ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+# Simple in-memory anti-spam limit: 8 submissions per sender per hour.
+# For multi-instance deployments, replace this with a DB/Redis rate limiter.
+rate_events = defaultdict(deque)
+
+
+class UserStates(StatesGroup):
+    waiting_for_anon_message = State()
+    waiting_for_anon_reply = State()
+    waiting_for_ai = State()
+
+
+def main_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔗 Моя ссылка", callback_data="my_link"),
+         InlineKeyboardButton(text="📥 Мои сообщения", callback_data="inbox")],
+        [InlineKeyboardButton(text="🤖 Общение с ИИ", callback_data="ai")],
+        [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="about")],
+    ])
+
+
+def message_actions(message_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="↩️ Ответить анонимно", callback_data=f"reply:{message_id}")],
+        [InlineKeyboardButton(text="🚫 Заблокировать отправителя", callback_data=f"block:{message_id}")],
+    ])
+
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                joined_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS anon_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                reply_to INTEGER,
+                FOREIGN KEY(reply_to) REFERENCES anon_messages(id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS blocks (
+                owner_id INTEGER NOT NULL,
+                blocked_sender_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(owner_id, blocked_sender_id)
+            )
+        """)
+        await db.commit()
+
+
+async def save_user(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users(user_id, joined_at) VALUES (?, ?)",
+            (user_id, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+
+
+async def get_bot_username(bot: Bot) -> str:
+    me = await bot.get_me()
+    return me.username or ""
+
+
+def under_rate_limit(sender_id: int) -> bool:
+    now = time.time()
+    q = rate_events[sender_id]
+    while q and now - q[0] > 3600:
+        q.popleft()
+    if len(q) >= 8:
+        return False
+    q.append(now)
+    return True
+
+
+async def is_blocked(recipient_id: int, sender_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM blocks WHERE owner_id=? AND blocked_sender_id=?",
+            (recipient_id, sender_id),
+        )
+        return await cur.fetchone() is not None
+
+
+async def add_anon_message(sender_id: int, recipient_id: int, body: str, reply_to=None) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """INSERT INTO anon_messages(sender_id, recipient_id, body, created_at, reply_to)
+               VALUES (?, ?, ?, ?, ?)""",
+            (sender_id, recipient_id, body,
+             datetime.now(timezone.utc).isoformat(), reply_to),
+        )
+        await db.commit()
+        return cur.lastrowid
+
+
+async def get_message(message_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, sender_id, recipient_id, body, reply_to FROM anon_messages WHERE id=?",
+            (message_id,),
+        )
+        return await cur.fetchone()
+
+
+async def recent_messages(user_id: int, limit: int = 10):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """SELECT id, body, created_at FROM anon_messages
+               WHERE recipient_id=? AND reply_to IS NULL
+               ORDER BY id DESC LIMIT ?""",
+            (user_id, limit),
+        )
+        return await cur.fetchall()
+
+
+@router.message(CommandStart())
+async def start(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    await save_user(message.from_user.id)
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].startswith("msg_"):
+        try:
+            recipient_id = int(parts[1][4:])
+        except ValueError:
+            await message.answer("Эта ссылка выглядит некорректно.")
+            return
+        if recipient_id == message.from_user.id:
+            await message.answer("Это ваша собственная ссылка 🙂")
+            return
+        await state.set_state(UserStates.waiting_for_anon_message)
+        await state.update_data(recipient_id=recipient_id)
+        await message.answer(
+            "✉️ Напишите анонимное сообщение. Получатель не увидит ваш Telegram-профиль.\n"
+            "Не отправляйте пароли, личные данные или угрозы. Для отмены — /cancel."
+        )
+        return
+
+    await message.answer(
+        "🌙 <b>Добро пожаловать в AnonChat!</b>\n\n"
+        "Создайте личную ссылку и получайте сообщения анонимно. "
+        "Также здесь есть отдельный раздел для общения с ИИ.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(Command("cancel"))
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Действие отменено.", reply_markup=main_menu())
+
+
+@router.callback_query(F.data == "my_link")
+async def my_link(callback: CallbackQuery, bot: Bot):
+    username = await get_bot_username(bot)
+    link = f"https://t.me/{username}?start=msg_{callback.from_user.id}"
+    await callback.message.answer(
+        "🔗 <b>Ваша персональная ссылка:</b>\n"
+        f"<code>{link}</code>\n\n"
+        "Опубликуйте её. Люди смогут отправлять вам сообщения через бота."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "about")
+async def about(callback: CallbackQuery):
+    await callback.message.answer(
+        "🌙 <b>Как работает AnonChat</b>\n\n"
+        "1. Откройте «Моя ссылка» и поделитесь ею.\n"
+        "2. Другой человек отправит сообщение через бота.\n"
+        "3. Вы получите текст и сможете ответить анонимно.\n\n"
+        "<b>Важно о приватности:</b> ваш профиль не показывается получателю, "
+        "но бот технически обрабатывает Telegram ID отправителя, чтобы доставить ответ "
+        "и применять блокировки. Администратор бота с доступом к серверу/базе может "
+        "получить доступ к этим данным. Не считайте сервис средством для секретной "
+        "или гарантированно неотслеживаемой переписки."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "inbox")
+async def inbox(callback: CallbackQuery):
+    rows = await recent_messages(callback.from_user.id)
+    if not rows:
+        await callback.message.answer("📭 Пока новых анонимных сообщений нет.")
+    else:
+        await callback.message.answer("📥 <b>Последние сообщения:</b>")
+        for msg_id, body, created_at in rows:
+            await callback.message.answer(
+                f"✉️ <b>Сообщение #{msg_id}</b>\n{body[:MAX_MESSAGE_LENGTH]}",
+                reply_markup=message_actions(msg_id),
+            )
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_for_anon_message)
+async def receive_anon_message(message: Message, state: FSMContext, bot: Bot):
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте текстовое сообщение. Для отмены — /cancel.")
+        return
+    body = message.text.strip()
+    if not body or len(body) > MAX_MESSAGE_LENGTH:
+        await message.answer(f"Сообщение должно содержать от 1 до {MAX_MESSAGE_LENGTH} символов.")
+        return
+    if not under_rate_limit(message.from_user.id):
+        await message.answer("Слишком много сообщений за короткое время. Попробуйте позже.")
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    recipient_id = data["recipient_id"]
+    if await is_blocked(recipient_id, message.from_user.id):
+        await message.answer("Получатель больше не принимает от вас сообщения.")
+        await state.clear()
+        return
+
+    try:
+        msg_id = await add_anon_message(message.from_user.id, recipient_id, body)
+        await bot.send_message(
+            recipient_id,
+            f"💌 <b>Новое анонимное сообщение #{msg_id}</b>\n\n{body}",
+            reply_markup=message_actions(msg_id),
+        )
+        await message.answer("✅ Сообщение отправлено анонимно.")
+    except Exception:
+        logger.exception("Could not deliver anonymous message")
+        await message.answer("Не удалось доставить сообщение. Возможно, получатель ещё не запускал бота.")
+    finally:
+        await state.clear()
+
+
+@router.callback_query(F.data.startswith("reply:"))
+async def begin_reply(callback: CallbackQuery, state: FSMContext):
+    try:
+        message_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    row = await get_message(message_id)
+    if not row or row[2] != callback.from_user.id:
+        await callback.answer("Это сообщение недоступно.", show_alert=True)
+        return
+    await state.set_state(UserStates.waiting_for_anon_reply)
+    await state.update_data(reply_message_id=message_id, original_sender_id=row[1])
+    await callback.message.answer("Напишите ответ. Он будет доставлен отправителю без раскрытия вашего профиля. /cancel — отмена.")
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_for_anon_reply)
+async def send_anon_reply(message: Message, state: FSMContext, bot: Bot):
+    if not message.text:
+        await message.answer("Отправьте текстовый ответ. Для отмены — /cancel.")
+        return
+    body = message.text.strip()
+    if not body or len(body) > MAX_MESSAGE_LENGTH:
+        await message.answer(f"Ответ должен содержать от 1 до {MAX_MESSAGE_LENGTH} символов.")
+        return
+    data = await state.get_data()
+    sender_id = data["original_sender_id"]
+    original_id = data["reply_message_id"]
+    try:
+        await add_anon_message(message.from_user.id, sender_id, body, reply_to=original_id)
+        await bot.send_message(sender_id, f"💬 <b>Анонимный ответ на ваше сообщение #{original_id}</b>\n\n{body}")
+        await message.answer("✅ Ваш анонимный ответ отправлен.")
+    except Exception:
+        logger.exception("Could not deliver anonymous reply")
+        await message.answer("Не удалось доставить ответ. Возможно, отправитель заблокировал бота.")
+    finally:
+        await state.clear()
+
+
+@router.callback_query(F.data.startswith("block:"))
+async def block_sender(callback: CallbackQuery):
+    try:
+        message_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    row = await get_message(message_id)
+    if not row or row[2] != callback.from_user.id:
+        await callback.answer("Это сообщение недоступно.", show_alert=True)
+        return
+    sender_id = row[1]
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO blocks(owner_id, blocked_sender_id, created_at) VALUES (?, ?, ?)",
+            (callback.from_user.id, sender_id, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    await callback.answer("Отправитель заблокирован.", show_alert=True)
+
+
+@router.callback_query(F.data == "ai")
+async def ai_start(callback: CallbackQuery, state: FSMContext):
+    if not ai_client:
+        await callback.message.answer(
+            "ИИ пока не настроен. Добавьте OPENAI_API_KEY в файл .env и перезапустите бота."
+        )
+    else:
+        await state.set_state(UserStates.waiting_for_ai)
+        await state.update_data(ai_history=[])
+        await callback.message.answer(
+            "🤖 Вы вошли в режим общения с ИИ. Напишите сообщение.\n"
+            "Команда /cancel вернёт вас в главное меню."
+        )
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_for_ai)
+async def ai_chat(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте текст.")
+        return
+    prompt = message.text.strip()
+    if len(prompt) > MAX_MESSAGE_LENGTH:
+        await message.answer(f"Сообщение слишком длинное (максимум {MAX_MESSAGE_LENGTH} символов).")
+        return
+    data = await state.get_data()
+    history = data.get("ai_history", [])
+    history.append({"role": "user", "content": prompt})
+    history = history[-AI_MAX_HISTORY:]
+    try:
+        response = await ai_client.responses.create(
+            model=OPENAI_MODEL,
+            instructions="Ты дружелюбный, безопасный и полезный русскоязычный помощник. Отвечай ясно и уважительно.",
+            input=history,
+            max_output_tokens=700,
+        )
+        answer = response.output_text or "Не удалось сформировать ответ."
+        history.append({"role": "assistant", "content": answer})
+        await state.update_data(ai_history=history[-AI_MAX_HISTORY:])
+        # Telegram message limit is 4096 characters.
+        await message.answer(answer[:4000])
+    except Exception:
+        logger.exception("OpenAI request failed")
+        await message.answer("Сейчас не удалось получить ответ от ИИ. Попробуйте немного позже.")
+
+
+async def main():
+    await init_db()
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    logger.info("AnonChat is starting")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+        if ai_client:
+            await ai_client.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
